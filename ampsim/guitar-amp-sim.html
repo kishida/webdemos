@@ -107,6 +107,8 @@
   .sig-dot.sig-on { background: var(--on); box-shadow: 0 0 9px var(--on), inset 0 0 2px #fff; }
   .sig-dot.clip-on { background: #ff3b3b; box-shadow: 0 0 10px #ff3b3b, inset 0 0 2px #fff; }
   .status-text { font-size: 9px; letter-spacing: 1.5px; color: var(--brass); white-space: nowrap; }
+  .status-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .status-row select { padding: 1px 4px; font-size: 9px; }
 
   .master-knob { display: flex; align-items: flex-end; }
 
@@ -122,6 +124,24 @@
     transition: all 0.12s;
   }
   .scene-btn:hover { border-color: var(--brass); color: var(--text); }
+  .preset-btns { position: relative; display: flex; gap: 4px; width: 100%; }
+  .preset-btn {
+    flex: 1; padding: 4px 0; border-radius: 4px; cursor: pointer;
+    background: linear-gradient(180deg, #3a3631, #1d1a16); border: 1px solid #000;
+    color: var(--text-dim); font-size: 9px; font-weight: 700; letter-spacing: 1px;
+  }
+  .preset-btn:hover, .preset-btn.open { border-color: var(--brass); color: var(--text); }
+  .preset-menu {
+    position: absolute; top: calc(100% + 4px); z-index: 20; min-width: 90px;
+    display: flex; flex-direction: column; padding: 3px; border-radius: 5px;
+    background: #1a1714; border: 1px solid var(--brass); box-shadow: 0 6px 16px rgba(0,0,0,0.6);
+  }
+  .preset-menu[hidden] { display: none; }
+  .preset-menu button {
+    padding: 6px 10px; text-align: left; background: none; border: none; border-radius: 3px;
+    color: var(--text); font-size: 10px; letter-spacing: 1px; cursor: pointer;
+  }
+  .preset-menu button:hover { background: rgba(201,161,74,0.25); }
   .scene-btn.active {
     background: linear-gradient(180deg, var(--brass), #8a6a26);
     color: #1a1308; border-color: var(--brass);
@@ -571,12 +591,23 @@
         <span class="sig-lamp"><span class="sig-dot" id="sigDot"></span>SIGNAL</span>
         <span class="sig-lamp"><span class="sig-dot" id="clipDot"></span>CLIP</span>
       </div>
-      <div class="status-text" id="status">STANDBY</div>
+      <div class="status-row">
+        <div class="status-text" id="status">STANDBY</div>
+        <select id="latencyMode" class="util-sel" title="音が途切れるときは MID や SAFE に（POWER を入れ直すと反映）">
+          <option value="low">LOW</option><option value="mid">MID</option><option value="safe">SAFE</option>
+        </select>
+      </div>
     </div>
     <div class="master-knob" id="masterKnob"></div>
     <div class="scene-box">
       <div class="scene-label">SCENE</div>
       <div class="scene-buttons" id="sceneButtons"></div>
+      <div class="preset-btns">
+        <button class="preset-btn" data-preset="save" title="設定を IR・NAM ごとファイルに保存">SAVE ▾</button>
+        <button class="preset-btn" data-preset="load" title="保存したファイルを読み込む">LOAD ▾</button>
+        <div class="preset-menu" id="presetMenu" hidden></div>
+        <input type="file" id="presetFile" accept=".json,application/json" hidden>
+      </div>
     </div>
   </div>
 </header>
@@ -979,7 +1010,7 @@ registerProcessor('vs-recorder', RecorderProcessor);
 let ctx, source, stream, analyser, rafId;
 let running = false;
 const nodes = {};
-let cabIRBuffer = null, cabIRName = null, cabIRGainValue = 1;
+let cabIRDom = null;
 // COOP/COEP 付きで配信されていないと SharedArrayBuffer 前提の機能は使えない
 document.getElementById('fileModeNote').hidden = location.protocol !== 'file:';
 
@@ -1088,6 +1119,9 @@ pedals.forEach(p => {
   p.knobs.forEach(k => state[p.id][k.id] = k.val);
   if (p.select) state[p.id][p.select.id] = p.select.val;
 });
+// シーンごとに持つ NAM のモデルとキャビの IR（namPool / irPool のキー）
+Object.assign(state.nam, { modelA: null, modelB: null, invA: false, invB: false });
+state.cab.ir = null;
 
 // ---- シーン (プリセット) ----
 const NUM_SCENES = 5;
@@ -1100,6 +1134,7 @@ const applyStateObj = obj => {
 let currentScene = 0;
 // 各シーンは初期状態のコピーで開始
 const scenes = Array.from({ length: NUM_SCENES }, () => cloneState());
+const defaultState = cloneState(); // 古いプリセットに無い項目はこの初期値で埋める
 
 // UIを状態に合わせて再描画するための登録関数群
 const uiRefreshers = [];   // ノブ・セレクト用
@@ -1209,23 +1244,31 @@ function buildMiniVU(p) {
   return vu;
 }
 
-// NAMの2系統。モデルはシーン共通で、シーンごとに Route とレベルで使い分ける
+// 読み込んだ NAM モデルと IR。シーンは id で参照し、中身が同じファイルは1つにまとめる
+const namPool = new Map(); // id → { name, json, rate, loudness, bad }
+const irPool = new Map();  // id → { name, bytes, buffer, gain }
+let poolSeq = 0;
+// NAMの2系統。モデルはシーンごと（state.nam.modelA / modelB）。各ノードには全シーン分を読み込んでおき、切替は選ぶだけ
 const namSlots = [
-  { key: 'A', json: null, name: null, rate: null, loudness: null, token: 0, lite: false, slimmable: false, invert: false },
-  { key: 'B', json: null, name: null, rate: null, loudness: null, token: 0, lite: false, slimmable: false, invert: false },
+  { key: 'A', node: null, loaded: new Map(), sel: undefined },
+  { key: 'B', node: null, loaded: new Map(), sel: undefined },
 ];
+// A2モデルの軽量サイズ。2系統同時でCPUが足りないときに使う（両系統まとめて切り替える）
+let namLite = false;
+let renderNamSize = () => {};
+const slotModelId = slot => state.nam['model' + slot.key];
+const slotModel = slot => namPool.get(slotModelId(slot)) || null;
+const usableModel = slot => { const m = slotModel(slot); return m && !m.bad ? m : null; };
 
-function updateNamSlotUI(slot, text) {
-  const rateNote = slot.rate && ctx && slot.rate !== ctx.sampleRate ? ` (${slot.rate / 1000}kHz用)` : '';
-  slot.nameEl.textContent = text || (slot.name ? slot.name + rateNote : `${slot.key}: — no model —`);
-  slot.btn.classList.toggle('ir-loaded', !!slot.json);
-  slot.clear.classList.toggle('visible', !!slot.json);
-  // A2の軽量サイズ。2系統同時でCPUが足りないときに使う
-  slot.size.style.display = slot.json && slot.slimmable ? '' : 'none';
-  slot.size.textContent = slot.lite ? 'LITE' : 'FULL';
-  slot.size.classList.toggle('ir-loaded', slot.lite);
-  slot.phase.style.display = slot.json ? '' : 'none';
-  slot.phase.classList.toggle('ir-loaded', slot.invert);
+function updateNamSlotUI(slot) {
+  const m = slotModel(slot);
+  const rateNote = m && m.rate && ctx && m.rate !== ctx.sampleRate ? ` (${m.rate / 1000}kHz用)` : '';
+  slot.nameEl.textContent = !m ? `${slot.key}: — no model —` : m.bad ? 'unsupported model' : m.name + rateNote;
+  slot.btn.classList.toggle('ir-loaded', !!m);
+  // 読み込みの有無で幅が変わらないよう、ボタンは場所を残したまま隠す
+  slot.clear.style.visibility = m ? '' : 'hidden';
+  slot.phase.style.visibility = m ? '' : 'hidden';
+  slot.phase.classList.toggle('ir-loaded', state.nam['inv' + slot.key]);
 }
 
 function buildNamSlot(slot) {
@@ -1235,55 +1278,107 @@ function buildNamSlot(slot) {
   row.innerHTML = `
     <input type="file" accept=".nam" style="display:none">
     <button class="ir-btn">LOAD ${slot.key}</button>
-    <span class="ir-name" style="flex:1;min-width:0;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
-    <button class="ir-btn" title="FULL: 標準サイズ / LITE: 軽量サイズ（CPU負荷が約1/6）">FULL</button>
+    <span class="ir-name" style="flex:none;width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
     <button class="ir-btn" title="位相反転（A+B で音が痩せるときに使う）">Ø</button>
-    <button class="ir-clear" title="Clear">✕</button>`;
+    <button class="ir-clear" title="Clear" style="display:block">✕</button>`;
   const input = row.querySelector('input');
-  [slot.btn, slot.size, slot.phase] = row.querySelectorAll('.ir-btn');
+  [slot.btn, slot.phase] = row.querySelectorAll('.ir-btn');
   slot.nameEl = row.querySelector('.ir-name');
   slot.clear = row.querySelector('.ir-clear');
   slot.btn.onclick = () => input.click();
   slot.phase.onclick = () => {
-    slot.invert = !slot.invert;
+    state.nam['inv' + slot.key] = !state.nam['inv' + slot.key];
     updateNamSlotUI(slot);
     if (running) applyParam('nam', 'route');
-  };
-  slot.size.onclick = () => {
-    slot.lite = !slot.lite;
-    updateNamSlotUI(slot);
-    if (running && slot.node) slot.node.port.postMessage({ slim: slot.lite ? 0 : 1 });
   };
   input.onchange = async () => {
     const file = input.files[0];
     input.value = '';
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const meta = JSON.parse(text);
-      slot.json = text;
-      slot.slimmable = false;
-      slot.invert = false;
-      slot.name = file.name.replace(/\.[^.]+$/, '');
-      slot.rate = meta.sample_rate || null;
-      slot.loudness = meta.metadata && typeof meta.metadata.loudness === 'number' ? meta.metadata.loudness : null;
-      updateNamSlotUI(slot);
-      if (running) sendNamModel(slot);
-    } catch (err) {
-      console.error(err);
-      updateNamSlotUI(slot, 'error loading');
-    }
+    if (file) setNamModel(slot, file.name.replace(/\.[^.]+$/, ''), await file.text());
   };
-  slot.clear.onclick = () => {
-    slot.json = slot.name = slot.rate = slot.loudness = null;
-    updateNamSlotUI(slot);
-    if (running && slot.node) {
-      slot.node.port.postMessage({ unload: true });
-      applyParam('nam', 'route');
-    }
-  };
+  slot.clear.onclick = () => clearNamModel(slot);
+  uiRefreshers.push(() => updateNamSlotUI(slot)); // シーン切替で表示を替える
   updateNamSlotUI(slot);
   return row;
+}
+
+// .nam の JSON テキストをプールに入れて id を返す。同じ中身ならすでにある id を返す
+function addNamModel(name, text) {
+  for (const [id, m] of namPool) if (m.json === text) return id;
+  let meta;
+  try { meta = JSON.parse(text); } catch (err) { console.error(err); return null; }
+  const id = 'nam' + (++poolSeq);
+  namPool.set(id, {
+    name, json: text, rate: meta.sample_rate || null, bad: false,
+    loudness: meta.metadata && typeof meta.metadata.loudness === 'number' ? meta.metadata.loudness : null,
+  });
+  return id;
+}
+// 今のシーンのスロットにモデルを入れる
+function setNamModel(slot, name, text) {
+  const id = addNamModel(name, text);
+  if (!id) { slot.nameEl.textContent = 'error loading'; return; }
+  state.nam['model' + slot.key] = id;
+  state.nam['inv' + slot.key] = false;
+  updateNamSlotUI(slot);
+  prunePools();
+  if (running) applyParam('nam', 'route');
+}
+function clearNamModel(slot) {
+  state.nam['model' + slot.key] = null;
+  state.nam['inv' + slot.key] = false;
+  updateNamSlotUI(slot);
+  prunePools();
+  if (running) applyParam('nam', 'route');
+}
+
+// 各シーンの状態。今のシーンは scenes[] より state のほうが新しい
+const liveScenes = () => scenes.map((sc, i) => (i === currentScene ? state : sc));
+
+// どのシーンからも使われなくなったモデルと IR を捨てる
+function prunePools() {
+  const list = liveScenes();
+  const usedNam = new Set(list.flatMap(sc => [sc.nam.modelA, sc.nam.modelB]));
+  const usedIR = new Set(list.map(sc => sc.cab.ir));
+  for (const id of [...namPool.keys()]) {
+    if (usedNam.has(id)) continue;
+    namPool.delete(id);
+    namSlots.forEach(slot => {
+      if (slot.loaded.delete(id) && running && slot.node) slot.node.port.postMessage({ unload: id });
+    });
+  }
+  for (const id of [...irPool.keys()]) if (!usedIR.has(id)) irPool.delete(id);
+}
+
+// 各ノードに全シーン分のモデルを読み込み（今のシーンを先に）、今のシーンのモデルを選ぶ
+function syncNamModels() {
+  if (!running || !namReady) return;
+  const list = liveScenes();
+  namSlots.forEach(slot => {
+    const k = 'model' + slot.key;
+    const ids = [state.nam[k], ...list.map(sc => sc.nam[k])];
+    ids.forEach(id => {
+      const m = namPool.get(id);
+      if (!m || slot.loaded.has(id)) return;
+      slot.loaded.set(id, 'loading');
+      slot.node.port.postMessage({ load: id, json: m.json });
+    });
+    const want = usableModel(slot) ? slotModelId(slot) : null;
+    if (slot.sel !== want) {
+      slot.sel = want;
+      slot.node.port.postMessage({ select: want });
+    }
+  });
+}
+function onNamLoaded(slot, { key, ok, loudness }) {
+  slot.loaded.set(key, ok ? 'ok' : 'bad');
+  const m = namPool.get(key);
+  if (m) {
+    if (ok) m.loudness = loudness;
+    else m.bad = true;
+  }
+  namSlots.forEach(updateNamSlotUI);
+  applyParam('nam', 'route');
 }
 
 // 各機材の見た目を生成
@@ -1313,10 +1408,22 @@ function buildUnit(p) {
     }
     if (p.id === 'nam') {
       namSlots.forEach(slot => el.appendChild(buildNamSlot(slot)));
-      // ROUTE は LOAD B の下に、ラベルを左に置いて1行で
+      // ROUTE は LOAD B の下に、ラベルを左に置いて1行で。右に FULL/LITE（A2モデルのサイズ、両系統共通）
       const route = bank.querySelector('.select-wrap');
       route.classList.add('nam-route');
       route.prepend(route.lastElementChild);
+      const size = document.createElement('button');
+      size.className = 'ir-btn';
+      size.title = 'A2モデルのサイズ（A/B共通）。FULL: 標準 / LITE: 軽量（CPU負荷が約1/6）';
+      const renderSize = () => { size.textContent = namLite ? 'LITE' : 'FULL'; size.classList.toggle('ir-loaded', namLite); };
+      size.onclick = () => {
+        namLite = !namLite;
+        renderSize();
+        if (running) namSlots.forEach(slot => slot.node?.port.postMessage({ slim: namLite ? 0 : 1 }));
+      };
+      renderSize();
+      renderNamSize = renderSize;
+      route.appendChild(size);
       el.appendChild(route);
     }
     el.appendChild(buildSwitch(p, el));
@@ -1387,52 +1494,85 @@ function buildUnit(p) {
     const irName = el.querySelector('.ir-name');
     const irClear = el.querySelector('.ir-clear');
 
+    cabIRDom = { irBtn, irName, irClear };
+    uiRefreshers.push(renderCabIR); // シーン切替で表示を替える
     irBtn.onclick = () => fileInput.click();
     fileInput.onchange = async () => {
       const file = fileInput.files[0];
-      if (!file) return;
-      try {
-        irBtn.textContent = 'LOADING…';
-        const arrayBuf = await file.arrayBuffer();
-        // decodeAudioData needs a running AudioContext
-        const decodeCtx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-        const audioBuffer = await decodeCtx.decodeAudioData(arrayBuf);
-        cabIRBuffer = audioBuffer;
-        cabIRName = file.name.replace(/\.[^.]+$/, '');
-
-        // IR の L2 ノルム = sqrt(全サンプルの二乗和 / チャンネル数)
-        // コンボルバーの出力 RMS ≈ 入力 RMS × L2ノルム なので 1/L2 で正規化し
-        // さらに ×2.4 してバイクアッドフィルター相当の音量感に揃える
-        let sumSq = 0;
-        for (let ch = 0; ch < audioBuffer.numberOfChannels; ch++) {
-          const d = audioBuffer.getChannelData(ch);
-          for (let i = 0; i < d.length; i++) sumSq += d[i] * d[i];
-        }
-        const irL2 = Math.sqrt(sumSq / audioBuffer.numberOfChannels);
-        cabIRGainValue = Math.min(30, Math.max(0.5, 2.4 / (irL2 || 1)));
-
-        irName.textContent = cabIRName;
-        irBtn.textContent = 'LOAD IR';
-        irBtn.classList.add('ir-loaded');
-        irClear.classList.add('visible');
-        if (running) { nodes.cabIR.buffer = cabIRBuffer; syncChain(); }
-      } catch (err) {
-        irBtn.textContent = 'LOAD IR';
-        irName.textContent = 'error loading';
-        console.error(err);
-      }
       fileInput.value = '';
+      if (file) await setCabIR(file.name.replace(/\.[^.]+$/, ''), await file.arrayBuffer());
     };
-    irClear.onclick = () => {
-      cabIRBuffer = null;
-      cabIRName = null;
-      irName.textContent = '— no IR —';
-      irBtn.classList.remove('ir-loaded');
-      irClear.classList.remove('visible');
-      if (running) { nodes.cabIR.buffer = null; syncChain(); }
-    };
+    irClear.onclick = clearCabIR;
   }
   return el;
+}
+
+// IR をプールに入れて id を返す。bytes は元のファイル（WAV など）。同じ中身ならすでにある id を返す
+function sameBytes(a, b) {
+  if (a.byteLength !== b.byteLength) return false;
+  const x = new Uint8Array(a), y = new Uint8Array(b);
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+  return true;
+}
+async function addIR(name, bytes) {
+  try {
+    const keep = bytes.slice(0); // decodeAudioData は渡したバッファを使い切るので、保存用にコピーしておく
+    for (const [id, e] of irPool) if (sameBytes(e.bytes, keep)) return id;
+    const decodeCtx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    const buffer = await decodeCtx.decodeAudioData(bytes);
+    // IR の L2 ノルム = sqrt(全サンプルの二乗和 / チャンネル数)
+    // コンボルバーの出力 RMS ≈ 入力 RMS × L2ノルム なので 1/L2 で正規化し
+    // さらに ×2.4 してバイクアッドフィルター相当の音量感に揃える
+    let sumSq = 0;
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      const d = buffer.getChannelData(ch);
+      for (let i = 0; i < d.length; i++) sumSq += d[i] * d[i];
+    }
+    const irL2 = Math.sqrt(sumSq / buffer.numberOfChannels);
+    const id = 'ir' + (++poolSeq);
+    irPool.set(id, { name, bytes: keep, buffer, gain: Math.min(30, Math.max(0.5, 2.4 / (irL2 || 1))) });
+    return id;
+  } catch (err) {
+    console.error(err);
+    return null;
+  }
+}
+// 今のシーンのキャビに IR を入れる
+async function setCabIR(name, bytes) {
+  const { irBtn, irName } = cabIRDom;
+  irBtn.textContent = 'LOADING…';
+  const id = await addIR(name, bytes);
+  irBtn.textContent = 'LOAD IR';
+  if (!id) { irName.textContent = 'error loading'; return; }
+  state.cab.ir = id;
+  renderCabIR();
+  prunePools();
+  if (running) syncChain();
+}
+function clearCabIR() {
+  state.cab.ir = null;
+  renderCabIR();
+  prunePools();
+  if (running) syncChain();
+}
+function renderCabIR() {
+  const { irBtn, irName, irClear } = cabIRDom, e = irPool.get(state.cab.ir);
+  irName.textContent = e ? e.name : '— no IR —';
+  irBtn.classList.toggle('ir-loaded', !!e);
+  irClear.classList.toggle('visible', !!e);
+}
+// シーンで IR が替わったら、空いているほうのコンボルバーに入れてクロスフェードする
+function updateCabIR() {
+  const id = state.cab.ir, e = irPool.get(id) || null;
+  if (id !== nodes.cabIRCur) {
+    nodes.cabIRCur = id;
+    if (e) {
+      nodes.cabIRSlot ^= 1;
+      nodes.cabIRs[nodes.cabIRSlot].buffer = e.buffer;
+    }
+  }
+  nodes.cabIRGains.forEach((g, i) => smooth(g.gain, e && i === nodes.cabIRSlot ? e.gain : 0, 0.008));
+  smooth(nodes.cabFilterGain.gain, e ? 0 : 1, 0.008);
 }
 
 // 3段に配置
@@ -1483,6 +1623,167 @@ function switchScene(idx) {
   if (running) syncChain();
   sceneBtns.forEach((b, i) => b.classList.toggle('active', i === idx));
 }
+
+// ---- プリセットの保存/読み込み（IR・NAM のファイルごと JSON に入れる）----
+const PRESET_FORMAT = 'valve-stack-preset';
+
+function bytesToB64(buf) {
+  const u8 = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function b64ToBytes(b64) {
+  const bin = atob(b64), u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8.buffer;
+}
+
+// ファイルに入っているモデルと IR をプールに入れ、ファイルのシーンを今の id に置き換える関数を返す
+async function loadPresetAssets(data) {
+  const namMap = {}, irMap = {};
+  for (const [id, m] of Object.entries(data.models || {})) namMap[id] = addNamModel(m.name, m.json);
+  for (const [id, ir] of Object.entries(data.irs || {})) irMap[id] = await addIR(ir.name, b64ToBytes(ir.data));
+  // version 1 のファイルは IR と NAM が全シーン共通だった
+  const v1 = data.version === 1 ? {
+    modelA: data.nam && data.nam[0] ? addNamModel(data.nam[0].name, data.nam[0].json) : null,
+    modelB: data.nam && data.nam[1] ? addNamModel(data.nam[1].name, data.nam[1].json) : null,
+    invA: !!(data.nam && data.nam[0] && data.nam[0].invert),
+    invB: !!(data.nam && data.nam[1] && data.nam[1].invert),
+    ir: data.ir ? await addIR(data.ir.name, b64ToBytes(data.ir.data)) : null,
+  } : null;
+  if (typeof data.namLite === 'boolean' && data.namLite !== namLite) {
+    namLite = data.namLite;
+    renderNamSize();
+    if (running) namSlots.forEach(slot => slot.node?.port.postMessage({ slim: namLite ? 0 : 1 }));
+  }
+  return sc => {
+    const out = presetScene(sc);
+    if (v1) {
+      Object.assign(out.nam, { modelA: v1.modelA, modelB: v1.modelB, invA: v1.invA, invB: v1.invB });
+      out.cab.ir = v1.ir;
+    } else {
+      out.nam.modelA = namMap[out.nam.modelA] || null;
+      out.nam.modelB = namMap[out.nam.modelB] || null;
+      out.cab.ir = irMap[out.cab.ir] || null;
+    }
+    return out;
+  };
+}
+// ファイルのシーンを初期値に重ねる（項目が増えても古いファイルを読めるように）
+function presetScene(obj) {
+  const out = JSON.parse(JSON.stringify(defaultState));
+  Object.keys(obj || {}).forEach(id => { if (out[id]) Object.assign(out[id], obj[id]); });
+  return out;
+}
+
+async function savePreset(kind) {
+  scenes[currentScene] = cloneState();
+  // モデルと IR は id ごとに1回だけ入れる（複数のシーンで同じものを使っていても1つ）
+  const list = kind === 'all' ? scenes : [scenes[currentScene]];
+  const models = {}, irs = {};
+  list.forEach(sc => {
+    [sc.nam.modelA, sc.nam.modelB].forEach(id => {
+      const m = namPool.get(id);
+      if (m) models[id] = { name: m.name, json: m.json };
+    });
+    const ir = irPool.get(sc.cab.ir);
+    if (ir) irs[sc.cab.ir] = { name: ir.name, data: bytesToB64(ir.bytes) };
+  });
+  const data = { format: PRESET_FORMAT, version: 2, kind, models, irs, namLite };
+  if (kind === 'all') { data.scenes = scenes; data.currentScene = currentScene; }
+  else data.scene = scenes[currentScene];
+  const text = JSON.stringify(data);
+  const fileName = kind === 'all' ? 'valve-stack-all.json' : `valve-stack-scene${currentScene + 1}.json`;
+  try {
+    if (window.showSaveFilePicker) {
+      const h = await showSaveFilePicker({ suggestedName: fileName, types: [{ description: 'VALVE STACK preset', accept: { 'application/json': ['.json'] } }] });
+      const w = await h.createWritable();
+      await w.write(text);
+      await w.close();
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      a.download = fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+    flashSceneLabel('SAVED');
+  } catch (err) {
+    if (err.name !== 'AbortError') { console.error(err); flashSceneLabel('SAVE ERROR'); }
+  }
+}
+
+async function loadPreset(kind, file) {
+  try {
+    const data = JSON.parse(await file.text());
+    if (data.format !== PRESET_FORMAT) throw new Error('not a preset');
+    if (kind === 'all' && !data.scenes) { flashSceneLabel('NOT ALL FILE'); return; }
+    const toScene = await loadPresetAssets(data);
+    if (kind === 'all') {
+      data.scenes.slice(0, NUM_SCENES).forEach((sc, i) => { scenes[i] = toScene(sc); });
+      const idx = Math.min(NUM_SCENES - 1, data.currentScene || 0);
+      currentScene = idx;
+      applyStateObj(scenes[idx]);
+      sceneBtns.forEach((b, i) => b.classList.toggle('active', i === idx));
+    } else {
+      // ALL のファイルからは、保存したときに選んでいたシーンを取り出す
+      const sc = data.scene || (data.scenes && data.scenes[data.currentScene || 0]);
+      applyStateObj(toScene(sc));
+      scenes[currentScene] = cloneState();
+    }
+    prunePools();
+    refreshAllUI();
+    if (running) syncChain();
+    flashSceneLabel('LOADED');
+  } catch (err) {
+    console.error(err);
+    flashSceneLabel('LOAD ERROR');
+  }
+}
+
+function flashSceneLabel(text) {
+  const el = document.querySelector('.scene-label');
+  el.textContent = text;
+  clearTimeout(flashSceneLabel.t);
+  flashSceneLabel.t = setTimeout(() => { el.textContent = 'SCENE'; }, 1800);
+}
+
+// SAVE / LOAD を押すと「SCENE n / ALL」のメニューを出す
+(function buildPresetMenu() {
+  const menu = document.getElementById('presetMenu');
+  const fileInput = document.getElementById('presetFile');
+  const btns = document.querySelectorAll('[data-preset]');
+  let pendingKind = 'scene';
+  const close = () => { menu.hidden = true; btns.forEach(b => b.classList.remove('open')); };
+  btns.forEach(btn => btn.onclick = e => {
+    e.stopPropagation();
+    const wasOpen = btn.classList.contains('open');
+    close();
+    if (wasOpen) return;
+    const action = btn.dataset.preset;
+    menu.innerHTML = '';
+    [['scene', `SCENE ${currentScene + 1}`], ['all', 'ALL']].forEach(([kind, label]) => {
+      const item = document.createElement('button');
+      item.textContent = label;
+      item.onclick = () => {
+        close();
+        if (action === 'save') savePreset(kind);
+        else { pendingKind = kind; fileInput.click(); }
+      };
+      menu.appendChild(item);
+    });
+    menu.style.left = btn.offsetLeft + 'px';
+    menu.hidden = false;
+    btn.classList.add('open');
+  });
+  document.addEventListener('click', e => { if (!menu.contains(e.target)) close(); });
+  fileInput.onchange = () => {
+    const f = fileInput.files[0];
+    fileInput.value = '';
+    if (f) loadPreset(pendingKind, f);
+  };
+})();
 
 // 数字キー 1〜5 でシーン切替
 window.addEventListener('keydown', e => {
@@ -1597,10 +1898,10 @@ function buildNodes() {
 
   nodes.cab = ctx.createBiquadFilter(); nodes.cab.type = 'lowpass'; nodes.cab.Q.value = 0.7;
   nodes.cabHp = ctx.createBiquadFilter(); nodes.cabHp.type = 'highpass'; nodes.cabHp.frequency.value = 90;
-  nodes.cabIR = ctx.createConvolver();
-  nodes.cabIR.normalize = false; // 手動でゲイン補正するので自動正規化は無効
-  if (cabIRBuffer) nodes.cabIR.buffer = cabIRBuffer;
-  nodes.cabIRGain = ctx.createGain();
+  // IR はシーンごとに替わるので2つ用意して切り替える。手動でゲイン補正するので自動正規化は無効
+  nodes.cabIRs = [0, 1].map(() => { const c = ctx.createConvolver(); c.normalize = false; return c; });
+  nodes.cabIRGains = [0, 1].map(() => { const g = ctx.createGain(); g.gain.value = 0; return g; });
+  nodes.cabIRSlot = 0; nodes.cabIRCur = undefined;
   nodes.cabFilterGain = ctx.createGain();
 
   // delay
@@ -1722,7 +2023,7 @@ function connectGraph() {
 
   // キャビネット: IRとフィルターは並列に置き、ゲインで選ぶ
   const cabOut = ctx.createGain();
-  nodes.cabHp.connect(nodes.cabIR); nodes.cabIR.connect(nodes.cabIRGain); nodes.cabIRGain.connect(cabOut);
+  nodes.cabIRs.forEach((c, i) => { nodes.cabHp.connect(c); c.connect(nodes.cabIRGains[i]); nodes.cabIRGains[i].connect(cabOut); });
   nodes.cabHp.connect(nodes.cabFilterGain); nodes.cabFilterGain.connect(nodes.cab); nodes.cab.connect(cabOut);
   head = addUnit('cab', head, nodes.cabHp, cabOut);
 
@@ -1761,9 +2062,7 @@ function syncChain() {
   });
   smooth(nodes.delaySend.gain, state.delay.on ? 1 : 0, 0.005);
   smooth(nodes.reverbSend.gain, state.reverb.on ? 1 : 0, 0.005);
-  const useIR = cabIRBuffer && nodes.cabIR.buffer;
-  smooth(nodes.cabIRGain.gain, useIR ? cabIRGainValue : 0, 0.005);
-  smooth(nodes.cabFilterGain.gain, useIR ? 0 : 1, 0.005);
+  updateCabIR();
   pedals.forEach(p => p.knobs.forEach(k => applyParam(p.id, k.id)));
 }
 
@@ -1818,9 +2117,10 @@ function applyParam(pedal, param) {
       break;
     case 'nam': {
       if (!namReady) break;
-      const [a, b] = namSlots;
+      syncNamModels();
+      const [a, b] = namSlots, hasA = !!usableModel(a), hasB = !!usableModel(b);
       // 片方しかモデルがなければ、Route に関係なくその系統だけを使う
-      const route = !b.json && a.json ? 'a' : !a.json && b.json ? 'b' : !a.json ? 'a' : s.route;
+      const route = !hasB && hasA ? 'a' : !hasA && hasB ? 'b' : !hasA ? 'a' : s.route;
       const gainA = namSlotGain(a, s.levelA), gainB = namSlotGain(b, s.levelB);
       const par = route === 'a+b' ? Math.SQRT1_2 : 1;
       smooth(nodes.namIn.gain, Math.pow(10, s.input / 20));
@@ -1880,8 +2180,9 @@ function applyParam(pedal, param) {
 // モデルの音量差はメタデータのラウドネスで揃える（±12dBまで）
 const NAM_TARGET_LOUDNESS = -13;
 function namSlotGain(slot, levelDb) {
-  const norm = slot.loudness === null ? 0 : Math.max(-12, Math.min(12, NAM_TARGET_LOUDNESS - slot.loudness));
-  return Math.pow(10, (levelDb + norm) / 20) * (slot.invert ? -1 : 1);
+  const m = usableModel(slot);
+  const norm = !m || m.loudness === null ? 0 : Math.max(-12, Math.min(12, NAM_TARGET_LOUDNESS - m.loudness));
+  return Math.pow(10, (levelDb + norm) / 20) * (state.nam['inv' + slot.key] ? -1 : 1);
 }
 
 // 使わない系統は処理を止める。止めるのはクロスフェードが終わってから
@@ -1891,23 +2192,6 @@ function setNamActive(slot, want) {
   const node = slot.node;
   if (want) node.port.postMessage({ active: true });
   else setTimeout(() => { if (!slot.want) node.port.postMessage({ active: false }); }, 60);
-}
-
-function sendNamModel(slot) {
-  const token = ++slot.token;
-  slot.node.port.onmessage = e => {
-    if (e.data.slotToken !== slot.token) return;
-    if (!e.data.ok) {
-      slot.json = slot.name = slot.rate = slot.loudness = null;
-      updateNamSlotUI(slot, 'unsupported model');
-    } else {
-      slot.loudness = e.data.loudness;
-      slot.slimmable = e.data.slimmable;
-      updateNamSlotUI(slot);
-    }
-    applyParam('nam', 'route');
-  };
-  slot.node.port.postMessage({ json: slot.json, token });
 }
 
 // ---- メーター ----
@@ -2103,7 +2387,7 @@ function updateLatencyStatus() {
 
 // NAMはサーバー経由のときだけ読み込む。失敗しても他の機能はそのまま動かす
 // 更新時にブラウザのキャッシュで古いエンジンを読まないよう、URLにバージョンを付ける
-const NAM_VERSION = 2;
+const NAM_VERSION = 3;
 let namReady = false, namWasm = null;
 async function loadNamEngine() {
   if (location.protocol === 'file:') return false;
@@ -2124,9 +2408,18 @@ async function loadNamEngine() {
 // 単一HTMLのまま読み込めるよう、ワークレットはBlob URLにする
 const workletUrl = URL.createObjectURL(new Blob([document.getElementById('dspWorklet').textContent], { type: 'text/javascript' }));
 
+// 出力バッファの大きさ。LOW は最小だが、処理が一瞬遅れると音が欠けて途切れる
+const LATENCY_HINTS = { low: 0, mid: 'interactive', safe: 'balanced' };
+const latencySel = document.getElementById('latencyMode');
+try { latencySel.value = localStorage.getItem('vs-latency') || 'low'; } catch (err) {}
+latencySel.onchange = async () => {
+  try { localStorage.setItem('vs-latency', latencySel.value); } catch (err) {}
+  if (running) { stop(); await start(); } // 入れ直して反映
+};
+
 async function start() {
   try {
-    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 0 });
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: LATENCY_HINTS[latencySel.value] });
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: false, noiseSuppression: false, autoGainControl: false,
@@ -2140,10 +2433,10 @@ async function start() {
     buildNodes();
     connectGraph();
     if (namReady) namSlots.forEach(slot => {
-      slot.want = undefined;
+      slot.want = undefined; slot.sel = undefined; slot.loaded = new Map();
+      slot.node.port.onmessage = e => onNamLoaded(slot, e.data);
       slot.node.port.postMessage({ wasm: namWasm });
-      slot.node.port.postMessage({ slim: slot.lite ? 0 : 1 });
-      if (slot.json) sendNamModel(slot);
+      slot.node.port.postMessage({ slim: namLite ? 0 : 1 });
       updateNamSlotUI(slot);
     });
     syncChain();
