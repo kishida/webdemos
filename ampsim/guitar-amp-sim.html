@@ -337,6 +337,18 @@
     letter-spacing: 1px; margin-top: 4px; font-variant-numeric: tabular-nums;
   }
 
+  /* チューナーのミュート: オンのとき赤く光る */
+  .unit.tuner .knob-bank { align-items: center; }
+  .tuner-mute {
+    background: linear-gradient(180deg, #3a3631, #1d1a16); color: var(--text-dim);
+    border: 1px solid #4a4640; border-radius: 4px; padding: 4px 8px;
+    font-size: 9px; font-weight: 700; letter-spacing: 1.5px; cursor: pointer;
+  }
+  .tuner-mute.on {
+    background: var(--led-on); color: #1a0d08; border-color: var(--led-on);
+    box-shadow: 0 0 6px rgba(255,90,60,0.6);
+  }
+
   /* ===== Amp head ===== */
   .unit.amp {
     flex: 1; min-width: 360px; padding: 0; border-radius: 10px; overflow: hidden;
@@ -431,6 +443,12 @@
   }
   .ir-btn:hover { background: linear-gradient(180deg, #4a4641, #2d2a26); }
   .ir-btn.ir-loaded { color: var(--on); border-color: var(--on); }
+  /* 位相反転: オフは暗く、オンは塗りつぶしで一目でわかるように */
+  .ir-btn.phase-btn { color: var(--text-dim); border-color: #4a4640; min-width: 26px; }
+  .ir-btn.phase-btn.phase-on {
+    background: var(--led-on); color: #1a0d08; border-color: var(--led-on);
+    box-shadow: 0 0 6px rgba(255,90,60,0.6);
+  }
   .ir-name {
     font-size: 9px; color: var(--text-dim); letter-spacing: 0.5px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -519,6 +537,13 @@
   .drum-side .knob { width: 36px; height: 36px; }
   .drum-side .knob::before { inset: 7px; }
   .drum-side .knob-pointer { height: 11px; top: 3px; transform-origin: 50% 15px; }
+  /* ルーパーのボタン行: CLEAR の右に小さめの Level ノブを並べる */
+  #looperUnit .loop-btns { flex-wrap: nowrap; align-items: center; gap: 5px; }
+  #looperUnit .loop-btns .util-btn { white-space: nowrap; padding-left: 8px; padding-right: 8px; margin-left: 0; }
+  #lLevelKnob .knob-wrap { width: 44px; gap: 2px; }
+  #lLevelKnob .knob { width: 32px; height: 32px; }
+  #lLevelKnob .knob::before { inset: 6px; }
+  #lLevelKnob .knob-pointer { height: 10px; top: 3px; transform-origin: 50% 13px; }
 
   /* ヘッダー内のコンパクトなメトロノーム（ロゴの右） */
   .metro-panel {
@@ -577,7 +602,7 @@
       <div class="brand-mark">◢◤</div>
       <div class="brand-text">
         <h1>VALVE STACK</h1>
-        <div class="subtitle">REALTIME GUITAR RIG · WEB AUDIO</div>
+        <div class="subtitle">WEB GUITAR RIG<br>2026/12/04</div>
       </div>
     </div>
     <button class="power" id="powerBtn"><span class="power-dot"></span>POWER</button>
@@ -616,9 +641,8 @@
 
 <div class="hint">
   <b>使い方:</b> POWER を押してオーディオインターフェース/マイクへのアクセスを許可してください。ペダルはフットスイッチ、アンプ/キャビは電源スイッチでON/OFF。ノブは上下ドラッグで調整、ダブルクリックで初期値に戻ります。<br>
-  <b>シーン:</b> 上部の 1〜5 ボタン（または数字キー 1〜5）で5つの音色を切り替え。各シーンは離れる直前の状態を自動で記憶します。<br>
-  <b>ハウリング対策:</b> スピーカーではなく<b>ヘッドホン</b>を。レイテンシを下げるにはオーディオインターフェース（48kHz）を推奨します。<br>
-  <b>起動方法:</b> 基本は <code>python serve.py</code> で起動し <code>http://localhost:8000/</code> を開いてください。<span id="fileModeNote" hidden> 現在はローカルファイルで開いているため、Neural Amp（NAM）は使えません。</span>
+  <b>シーン:</b> 上部の 1〜5 ボタン（または数字キー 1〜5）で5つの音色を切り替え。各シーンは離れる直前の状態を自動で記憶します。<span id="fileModeNote" hidden><br>
+  <b>注意:</b> ローカルファイルとして開いているため、Neural Amp（NAM）は使えません。</span>
 </div>
 
 <script type="text/plain" id="dspWorklet">
@@ -997,8 +1021,13 @@ class RecorderProcessor extends AudioWorkletProcessor {
     for (let n = skip; n < len && job.count < job.data.length; n++) {
       job.data[job.count++] = inp ? inp[n] : 0;
     }
+    // split まで録れたら先にその分を送る（ループ本体）。残り（余韻）は最後まで録ってから送る
+    if (job.split && !job.sent && job.count >= job.split) {
+      job.sent = true;
+      this.port.postMessage({ id: job.id, part: 'main', data: job.data.slice(0, job.split) });
+    }
     if (job.count >= job.data.length) {
-      this.port.postMessage({ id: job.id, data: job.data }, [job.data.buffer]);
+      this.port.postMessage({ id: job.id, part: 'tail', data: job.data }, [job.data.buffer]);
       this.job = null;
     }
     return true;
@@ -1017,6 +1046,8 @@ document.getElementById('fileModeNote').hidden = location.protocol !== 'file:';
 // ---- エフェクトチェーン定義 ----
 // 信号順: input -> noiseGate -> compressor -> overdrive -> tone(amp EQ) -> cabinet(IR) -> delay -> reverb -> output
 
+// チューナーのミュートモード（シーンに関係なく共通）
+let tunerMute = localStorage.getItem('vs-tuner-mute') === '1';
 const pedals = [
   {
     id: 'tuner', name: 'Tuner', kind: 'tuner', color: '#2c3e50', defaultOn: false,
@@ -1268,7 +1299,9 @@ function updateNamSlotUI(slot) {
   // 読み込みの有無で幅が変わらないよう、ボタンは場所を残したまま隠す
   slot.clear.style.visibility = m ? '' : 'hidden';
   slot.phase.style.visibility = m ? '' : 'hidden';
-  slot.phase.classList.toggle('ir-loaded', state.nam['inv' + slot.key]);
+  const inv = state.nam['inv' + slot.key];
+  slot.phase.classList.toggle('phase-on', inv);
+  slot.phase.title = `位相反転: ${inv ? 'ON' : 'OFF'}（A+B で音が痩せるときに使う）`;
 }
 
 function buildNamSlot(slot) {
@@ -1279,7 +1312,7 @@ function buildNamSlot(slot) {
     <input type="file" accept=".nam" style="display:none">
     <button class="ir-btn">LOAD ${slot.key}</button>
     <span class="ir-name" style="flex:none;width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
-    <button class="ir-btn" title="位相反転（A+B で音が痩せるときに使う）">Ø</button>
+    <button class="ir-btn phase-btn" title="位相反転（A+B で音が痩せるときに使う）">Ø</button>
     <button class="ir-clear" title="Clear" style="display:block">✕</button>`;
   const input = row.querySelector('input');
   [slot.btn, slot.phase] = row.querySelectorAll('.ir-btn');
@@ -1322,6 +1355,12 @@ function setNamModel(slot, name, text) {
   state.nam['inv' + slot.key] = false;
   updateNamSlotUI(slot);
   prunePools();
+  // オフのときにモデルを入れたら、すぐ鳴らせるようにオンにする
+  if (!state.nam.on) {
+    state.nam.on = true;
+    switchRefreshers.forEach(fn => fn());
+    if (running) { syncChain(); return; }
+  }
   if (running) applyParam('nam', 'route');
 }
 function clearNamModel(slot) {
@@ -1465,6 +1504,22 @@ function buildUnit(p) {
       <div class="knob-bank"></div>`;
     const bank = el.querySelector('.knob-bank');
     p.knobs.forEach(k => bank.appendChild(buildKnob(p, k)));
+    // ミュートモード: チューナーがオンの間はギターの音を出さない
+    const mute = document.createElement('button');
+    mute.className = 'tuner-mute';
+    mute.textContent = 'MUTE';
+    const renderMute = () => {
+      mute.classList.toggle('on', tunerMute);
+      mute.title = `チューナー中のミュート: ${tunerMute ? 'ON' : 'OFF'}`;
+    };
+    mute.onclick = () => {
+      tunerMute = !tunerMute;
+      localStorage.setItem('vs-tuner-mute', tunerMute ? '1' : '0');
+      renderMute();
+      if (running) updateTunerMute();
+    };
+    renderMute();
+    bank.appendChild(mute);
     el.appendChild(buildSwitch(p, el));
 
   } else if (p.kind === 'cab') {
@@ -2040,7 +2095,9 @@ function connectGraph() {
   nodes.reverb.connect(nodes.reverbWet);
   head = addSendUnit('reverb', head, nodes.reverbDry, nodes.reverbSend, nodes.reverb, nodes.reverbWet);
 
-  head.connect(nodes.master);
+  // チューナーのミュート用。ドラムとルーパーは別経路なので止まらない
+  nodes.tunerMute = ctx.createGain();
+  head.connect(nodes.tunerMute); nodes.tunerMute.connect(nodes.master);
   nodes.master.connect(nodes.analyser);
   nodes.master.connect(nodes.taps.master);
   nodes.analyser.connect(ctx.destination);
@@ -2063,7 +2120,11 @@ function syncChain() {
   smooth(nodes.delaySend.gain, state.delay.on ? 1 : 0, 0.005);
   smooth(nodes.reverbSend.gain, state.reverb.on ? 1 : 0, 0.005);
   updateCabIR();
+  updateTunerMute();
   pedals.forEach(p => p.knobs.forEach(k => applyParam(p.id, k.id)));
+}
+function updateTunerMute() {
+  smooth(nodes.tunerMute.gain, state.tuner.on && tunerMute ? 0 : 1, 0.005);
 }
 
 // リバーブ長が変わったときだけIRを作り直す。差し替えのノイズはウェットを絞って隠す
@@ -2439,8 +2500,8 @@ async function start() {
       slot.node.port.postMessage({ slim: namLite ? 0 : 1 });
       updateNamSlotUI(slot);
     });
+    running = true; // syncChain 内の NAM モデル読み込みは running のときだけ動くので先に立てる
     syncChain();
-    running = true;
     const btn = document.getElementById('powerBtn');
     btn.innerHTML = '<span class="power-dot"></span>ON';
     btn.classList.add('live');
@@ -2470,7 +2531,7 @@ function stop() {
     v.ctx.clearRect(0, 0, v.cv.width, v.cv.height);
   });
   // ルーパーは電源に依存するので停止（メトロノームは独立して継続）
-  stopPlayback();
+  looper.run = false; stopSliceVoices(looper); looper.out = null;
   looper.pendingPlay = false;
   looper.state = 'empty'; looper.recId++;
   looper.buffer = null;
@@ -2482,9 +2543,12 @@ function stop() {
 const metro = { on: false, bpm: 120, beats: 4 };
 const looper = {
   countBeats: 4, bars: 4, recMetro: true, recScene: 0, playScene: 1,
+  level: 1,                    // 再生音量
   state: 'empty',              // empty | countin | recording | playing | stopped
-  buffer: null, source: null, gain: null,
-  recId: 0,
+  buffer: null, recId: 0, recBpm: 120,
+  // 再生はドラムループと同じスライス方式（テンポを変えても音程は変わらない）
+  run: false, waiting: true, out: null,
+  onsets: [], bpm: 0, beats: 0, slices: [], byBeat: [], beat: 0, voices: new Set(),
   phaseBeat: 0, targetBeats: 0,
   capTime: 0, capLen: 0, pendingPlay: false,
 };
@@ -2613,10 +2677,11 @@ let utilDom = {};
           <div class="util-field"><label>Rec Scene</label><select id="lRecScene" class="util-sel">${sceneOpts}</select></div>
           <div class="util-field"><label>Play Scene</label><select id="lPlayScene" class="util-sel">${sceneOpts}</select></div>
         </div>
-        <div class="util-row">
+        <div class="util-row loop-btns">
           <button class="util-btn rec" id="lRec">● REC</button>
           <button class="util-btn play" id="lPlayStop">▶ PLAY</button>
           <button class="util-btn" id="lClear">CLEAR</button>
+          <div id="lLevelKnob"></div>
         </div>
         <div class="looper-status" id="lStatus">EMPTY</div>
       </div>`;
@@ -2625,6 +2690,16 @@ let utilDom = {};
   const timeRow = rack.querySelectorAll('.rack-row')[2];
   const units = timeRow.querySelector('.row-units');
   while (wrap.firstElementChild) units.appendChild(wrap.firstElementChild);
+
+  units.querySelector('#lLevelKnob').appendChild(buildKnob({ id: 'looper' },
+    { id: 'level', label: 'Level', min: 0, max: 1.5, val: 1 },
+    {
+      get: () => looper.level,
+      set: v => {
+        looper.level = v;
+        if (looper.out) looper.out.gain.setTargetAtTime(v, looper.out.context.currentTime, 0.02);
+      },
+    }));
 
   const q = sel => units.querySelector(sel);   // ルーパー用(3段目)
   const m = sel => metroEl.querySelector(sel); // メトロノーム用(ヘッダー)
@@ -2732,7 +2807,7 @@ function renderDots(active) {
 
 // ---- クロック（metroCtx ベースの先読みスケジューラ）----
 function updateClock() {
-  const need = metro.on || drum.on || looperArmed();
+  const need = metro.on || drum.on || looperArmed() || looper.run;
   if (need && !clock.running) {
     ensureMetroCtx();
     clock.running = true;
@@ -2741,11 +2816,6 @@ function updateClock() {
     clock.timer = setInterval(clockTick, 25);
   } else if (!need && clock.running) {
     stopClock();
-  }
-  // 小節頭待ちのままクロックが止まったらすぐ再生する
-  if (!clock.running && looper.pendingPlay) {
-    looper.pendingPlay = false;
-    startPlayback();
   }
 }
 function stopClock() {
@@ -2781,10 +2851,8 @@ function handleBeat(time) {
 
   if (accent && drum.waiting) { drum.waiting = false; drum.beat = 0; } // ドラムは小節頭から
   if (drum.on && drum.buffer && !drum.waiting) scheduleDrumBeat(time, 60 / metro.bpm);
-  if (accent && looper.pendingPlay) {
-    looper.pendingPlay = false;
-    startPlayback(metroToCtx(time) - roundTripLatency());
-  }
+  if (accent && looper.pendingPlay) { looper.pendingPlay = false; looper.waiting = false; looper.beat = 0; } // ルーパーも小節頭から
+  if (looper.run && looper.buffer && !looper.waiting) scheduleLooperBeat(time, 60 / metro.bpm);
 
   if (looper.state === 'countin') {
     looper.phaseBeat++;
@@ -2952,19 +3020,7 @@ function drumOnsets(x, env, sr) {
 // BPM が決まったらループの拍数とスライス(拍位置・元の長さ)を作り直す
 function setDrumBpm(v) {
   if (!drum.buffer || !(v > 0)) return;
-  const dur = drum.buffer.duration;
-  drum.bpm = Math.max(30, Math.min(300, v));
-  const spb = 60 / drum.bpm;
-  drum.beats = Math.max(1, Math.round(dur / spb));
-  const loopLen = Math.min(dur, drum.beats * spb);
-  const starts = drum.onsets.filter(t => t < loopLen - 0.01);
-  drum.slices = starts.map((t, i) => {
-    const end = i + 1 < starts.length ? starts[i + 1] : loopLen;
-    return { off: t, len: end - t, pos: t / spb, gap: (i + 1 < starts.length ? end / spb : drum.beats) - t / spb };
-  });
-  drum.byBeat = Array.from({ length: drum.beats }, () => []);
-  for (const s of drum.slices) drum.byBeat[Math.min(drum.beats - 1, Math.floor(s.pos))].push(s);
-  drum.beat %= drum.beats;
+  buildSlices(drum, v);
   utilDom.dBpm.value = drum.bpm.toFixed(1);
   updateDrumStatus();
 }
@@ -2984,38 +3040,116 @@ function setDrumOn(on) {
   updateClock();
 }
 
-function stopDrumVoices() {
-  for (const v of drum.voices) { try { v.stop(); } catch (e) {} }
-  drum.voices.clear();
+function stopDrumVoices() { stopSliceVoices(drum); }
+
+function scheduleDrumBeat(time, spb) {
+  if (!drum.out) {
+    drum.out = metroCtx.createGain();
+    drum.out.gain.value = drum.level;
+    drum.out.connect(metroCtx.destination);
+  }
+  scheduleSliceBeat(drum, metroCtx, time, spb, false);
+}
+
+// ---- スライス再生（ドラムループとルーパーで共用）----
+// lp は { buffer, onsets(秒), bpm, beats, slices, byBeat, beat, voices, out }。
+// 打音ごとに切ったスライスを、今のテンポの拍位置に元の速さで並べるのでピッチは変わらない
+function buildSlices(lp, bpm) {
+  const dur = lp.buffer.duration;
+  lp.bpm = Math.max(30, Math.min(300, bpm));
+  const spb = 60 / lp.bpm;
+  lp.beats = Math.max(1, Math.round(dur / spb));
+  const loopLen = Math.min(dur, lp.beats * spb);
+  const starts = lp.onsets.filter(t => t < loopLen - 0.01);
+  lp.slices = starts.map((t, i) => {
+    const end = i + 1 < starts.length ? starts[i + 1] : loopLen;
+    return { off: t, len: end - t, pos: t / spb, gap: (i + 1 < starts.length ? end / spb : lp.beats) - t / spb };
+  });
+  lp.byBeat = Array.from({ length: lp.beats }, () => []);
+  for (const sl of lp.slices) lp.byBeat[Math.min(lp.beats - 1, Math.floor(sl.pos))].push(sl);
+  lp.beat %= lp.beats;
+}
+
+function stopSliceVoices(lp) {
+  for (const v of lp.voices) { try { v.stop(); } catch (e) {} }
+  lp.voices.clear();
 }
 
 // 1拍分のスライスを予約する。各スライスは元の速さで鳴らし、次のスライスと短くクロスフェードする。
-// 前のスライスは次の打音の手前(DRUM_LEAD)の部分へ伸ばすので、元のテンポなら継ぎ目なく元の波形に戻る
+// 前のスライスは次の打音の手前(DRUM_LEAD)の部分へ伸ばすので、元のテンポなら継ぎ目なく元の波形に戻る。
+// stretch のときは、スライスを次のスライスまでの長さに伸び縮みさせる（ギターの持続音向け。
+// 弾き始めを拾いそこねて長いスライスになっても、全体が同じ比率で伸縮するので拍はずれない）
 const DRUM_LEAD = 0.005, DRUM_XFADE = 0.003;
-function scheduleDrumBeat(time, spb) {
-  const c = metroCtx;
-  if (!drum.out) {
-    drum.out = c.createGain();
-    drum.out.gain.value = drum.level;
-    drum.out.connect(c.destination);
+function scheduleSliceBeat(lp, c, time, spb, stretch) {
+  const k = lp.beat % lp.beats;
+  lp.beat = (k + 1) % lp.beats;
+  for (const sl of lp.byBeat[k]) {
+    const t = time + (sl.pos - k) * spb, span = sl.gap * spb;
+    const min = STRETCH_ATTACK + 2 * STRETCH_HOP;
+    if (stretch && Math.abs(span - sl.len) > sl.len * 0.01 && sl.len >= min && span >= min) stretchSlice(lp, c, sl, t, span);
+    else playPiece(lp, c, lp.out, t, sl.off, Math.min(sl.len, span), DRUM_XFADE, DRUM_XFADE);
   }
-  const k = drum.beat % drum.beats;
-  drum.beat = (k + 1) % drum.beats;
-  for (const s of drum.byBeat[k]) {
-    const t = time + (s.pos - k) * spb;
-    const dur = Math.min(s.len, s.gap * spb);
-    const src = c.createBufferSource(), g = c.createGain();
-    src.buffer = drum.buffer;
-    g.gain.setValueAtTime(0, t);
-    g.gain.linearRampToValueAtTime(1, t + DRUM_XFADE);
-    g.gain.setValueAtTime(1, t + dur);
-    g.gain.linearRampToValueAtTime(0, t + dur + DRUM_XFADE);
-    src.connect(g); g.connect(drum.out);
-    src.start(t, s.off);
-    src.stop(t + dur + DRUM_XFADE);
-    drum.voices.add(src);
-    src.onended = () => { drum.voices.delete(src); g.disconnect(); };
+}
+
+// バッファの off から dur 秒を時刻 t に鳴らす。頭は fin 秒で上げ、終わりは fout 秒で下げる。
+// 予約が遅れて t を過ぎていたら、過ぎた分だけ先から鳴らす
+function playPiece(lp, c, dest, t, off, dur, fin, fout) {
+  const now = c.currentTime + 0.002, end = t + dur + fout;
+  if (end <= now) return null;
+  const skip = Math.max(0, now - t);
+  const src = c.createBufferSource(), g = c.createGain();
+  src.buffer = lp.buffer;
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(1, t + fin);
+  g.gain.setValueAtTime(1, t + dur);
+  g.gain.linearRampToValueAtTime(0, end);
+  src.connect(g); g.connect(dest);
+  src.start(t + skip, off + skip);
+  src.stop(end);
+  lp.voices.add(src);
+  src.onended = () => { lp.voices.delete(src); g.disconnect(); };
+  return src;
+}
+
+// 音程を変えずにスライスを span 秒に伸縮する（WSOLA）。頭(STRETCH_ATTACK)はそのまま鳴らし、
+// 残りは短い断片を半分ずつ重ねて並べる。各断片は前の断片の続きと波形が一番そろう位置から取る
+const STRETCH_ATTACK = 0.04, STRETCH_HOP = 0.03, STRETCH_SEEK = 0.006;
+function stretchSlice(lp, c, sl, t, span) {
+  const x = lp.buffer.getChannelData(0), sr = lp.buffer.sampleRate;
+  const A = STRETCH_ATTACK, H = STRETCH_HOP;
+  // スライス全体の出口: 次のスライスの頭で短く下げる
+  const sg = c.createGain();
+  sg.gain.setValueAtTime(1, t + span);
+  sg.gain.linearRampToValueAtTime(0, t + span + DRUM_XFADE);
+  sg.connect(lp.out);
+  let lastSrc = playPiece(lp, c, sg, t, sl.off, A, DRUM_XFADE, H);
+  // 元の音を読み進める速さ（遅くすると < 1）。スライスの中の位置は全体の比率どおりに置くので、
+  // 弾き始めを拾いそこねてスライスが長くなっても、中の音は拍の位置に来る
+  const rate = sl.len / span;
+  const first = sl.off + A, limit = sl.off + sl.len - 2 * H; // 頭を繰り返さない・次の打音に食い込まない
+  let natural = first;                             // 前の断片をそのまま続けた場合の位置
+  for (let tau = A, n = 0; tau < span && n < 4000; tau += H, n++) {
+    const nominal = Math.max(first, Math.min(limit, sl.off + tau * rate));
+    const p = n === 0 ? natural : wsolaSeek(x, sr, natural, nominal, first, limit);
+    lastSrc = playPiece(lp, c, sg, t + tau, p, H, H, H) || lastSrc;
+    natural = p + H;
   }
+  if (lastSrc) lastSrc.addEventListener('ended', () => sg.disconnect());
+  else sg.disconnect();
+}
+// nominal の前後 STRETCH_SEEK 秒で、natural から始まる波形と一番よく重なる位置(秒)を探す
+function wsolaSeek(x, sr, natural, nominal, lo, hi) {
+  const W = Math.round(0.015 * sr), D = Math.round(STRETCH_SEEK * sr);
+  const q = Math.round(natural * sr), n0 = Math.round(nominal * sr);
+  const a = Math.max(Math.round(lo * sr), n0 - D), b = Math.min(Math.round(hi * sr), n0 + D);
+  if (a > b) return Math.max(lo, Math.min(hi, nominal));
+  let best = a, bestScore = -Infinity;
+  for (let p = a; p <= b; p += 2) {
+    let sum = 0;
+    for (let i = 0; i < W; i += 3) sum += (x[q + i] || 0) * (x[p + i] || 0);
+    if (sum > bestScore) { bestScore = sum; best = p; }
+  }
+  return best / sr;
 }
 
 // ---- ルーパー本体（録音はギターの ctx を使うので電源ONが必要）----
@@ -3041,12 +3175,20 @@ function armRecord() {
 }
 
 // metroCtx 上の拍の時刻を ctx のフレームに換算し、その位置から録音する
+// 小節数ぶんに加えて、入出力の遅れの分と余韻(LOOP_TAIL 秒)を余分に録る。
+// 余韻は録れたらループの頭に重ねるので、小節線をまたいで鳴っている音が継ぎ目で途切れない
+const LOOP_TAIL = 2;
 function startCapture(time) {
-  const startFrame = Math.round((ctx.currentTime + time - metroCtx.currentTime) * ctx.sampleRate);
-  const len = Math.round(looper.bars * metro.beats * 60 / metro.bpm * ctx.sampleRate);
-  const data = new Float32Array(len);
-  looper.capTime = time; looper.capLen = len / ctx.sampleRate;
-  nodes.looperRec.port.postMessage({ id: ++looper.recId, startFrame, data }, [data.buffer]);
+  const sr = ctx.sampleRate;
+  const startFrame = Math.round((ctx.currentTime + time - metroCtx.currentTime) * sr);
+  const len = Math.round(looper.bars * metro.beats * 60 / metro.bpm * sr);
+  // クリックに合わせて弾いた音は遅れの分だけ後ろに入るので、その分ずらした所をループの頭にする
+  const shift = Math.max(0, Math.round(roundTripLatency() * sr));
+  const tail = Math.max(0, Math.round(Math.min(LOOP_TAIL, len / sr - 0.5) * sr));
+  const data = new Float32Array(shift + len + tail);
+  looper.capTime = time; looper.capLen = len / sr; looper.recBpm = metro.bpm;
+  looper.cap = { shift, len, tail };
+  nodes.looperRec.port.postMessage({ id: ++looper.recId, startFrame, data, split: shift + len }, [data.buffer]);
 }
 
 // metroCtx の時刻を ctx の時刻に換算する
@@ -3061,60 +3203,125 @@ function cancelCapture() {
   if (nodes.looperRec) nodes.looperRec.port.postMessage({ cancel: true });
 }
 
-function finalizeLoop({ id, data: d }) {
+function finalizeLoop({ id, part, data: d }) {
   if (id !== looper.recId) return; // 取り消し済みの録音
-  const len = d.length;
-  // ループ境界のプチノイズ対策に短いフェード
+  if (part === 'tail') { addLoopTail(d); return; }
+  const { shift, len } = looper.cap;
+  // ループ境界のプチノイズ対策に短いフェード（終わりのフェードは余韻を重ねたら外す）
+  const loop = d.slice(shift, shift + len);
   const f = Math.min(256, len >> 1);
-  for (let i = 0; i < f; i++) { const g = i / f; d[i] *= g; d[len - 1 - i] *= g; }
+  for (let i = 0; i < f; i++) { const g = i / f; loop[i] *= g; loop[len - 1 - i] *= g; }
   const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-  buf.copyToChannel(d, 0);
+  buf.copyToChannel(loop, 0);
+  stopSliceVoices(looper);
   looper.buffer = buf;
-  looper.state = 'playing';
+  looper.onsets = addBeatCuts(looperOnsets(loop, buf.sampleRate), 60 / looper.recBpm, buf.duration);
+  looper.beat = 0;
+  buildSlices(looper, looper.recBpm);
+  looper.state = 'playing'; looper.run = true;
   switchScene(looper.playScene);   // 再生シーンへ切替
-  // クロックが動いていれば録音終了の拍に頭を合わせる（メッセージの遅れ分は途中から再生）
-  if (clock.running) startPlayback(metroToCtx(looper.capTime + looper.capLen) - roundTripLatency());
-  else startPlayback();
+  startLoopAt(looper.capTime + looper.capLen); // 録音終わりの小節頭から
   utilDom.lRec.classList.remove('armed');
   updatePlayStopBtn();
   setStatus('▶ PLAYING (' + looper.bars + ' bars)');
   updateClock();
 }
 
-// when (ctx の時刻) にループの頭が来るように再生する。過ぎていればその分だけ進めた位置から
-function startPlayback(when = 0) {
-  stopPlayback();
+// 小節線のあとも鳴っていた余韻をループの頭に重ねる。1周目の頭は生の音がちょうど鳴っているので、2周目から入る
+function addLoopTail(d) {
   if (!looper.buffer) return;
-  const src = ctx.createBufferSource();
-  src.buffer = looper.buffer; src.loop = true;
-  const g = ctx.createGain(); g.gain.value = 1;
-  src.connect(g); g.connect(ctx.destination);
-  const now = ctx.currentTime + 0.005, dur = looper.buffer.duration;
-  if (when >= now) src.start(when);
-  else src.start(now, (((now - when) % dur) + dur) % dur);
-  looper.source = src; looper.gain = g;
+  const { shift, len } = looper.cap, sr = ctx.sampleRate;
+  // 録音が終わってから弾き始めた音は余韻ではないので、その手前で切る
+  const pre = Math.min(shift + len, Math.round(0.15 * sr));
+  const seg = d.subarray(shift + len - pre, shift + len + looper.cap.tail);
+  const next = looperOnsets(seg, sr).find(t => t >= pre / sr - 0.03);
+  const tail = next === undefined ? looper.cap.tail : Math.max(0, Math.round(next * sr) - pre);
+  if (tail < 64) return;
+  const loop = d.slice(shift, shift + len);
+  const f = Math.min(256, len >> 1);
+  for (let i = 0; i < f; i++) loop[i] *= i / f; // 頭だけフェード。終わりは余韻へそのまままつながる
+  const out = Math.min(tail, Math.round((next === undefined ? 0.05 : 0.01) * sr)); // 余韻の終わりは短く下げる
+  for (let i = 0; i < tail; i++) {
+    const g = i >= tail - out ? (tail - i) / out : 1;
+    loop[i] += d[shift + len + i] * g;
+  }
+  const buf = ctx.createBuffer(1, len, sr);
+  buf.copyToChannel(loop, 0);
+  looper.buffer = buf; // スライスの位置は同じなので、差し替えるだけ
 }
-function stopPlayback() {
-  if (looper.source) { try { looper.source.stop(); } catch (e) {} try { looper.source.disconnect(); } catch (e) {} looper.source = null; }
-  if (looper.gain) { try { looper.gain.disconnect(); } catch (e) {} looper.gain = null; }
+
+// ギターの弾き始め(秒)。持続音の揺れで細かく切れないよう、音量がはっきり上がった所だけを拾う
+function looperOnsets(x, sr) {
+  const hop = 256, win = 512, frames = Math.max(1, Math.floor((x.length - win) / hop) + 1);
+  const db = new Float32Array(frames);
+  for (let f = 0; f < frames; f++) {
+    let s = 0;
+    for (let i = f * hop; i < f * hop + win; i++) s += x[i] * x[i];
+    db[f] = 10 * Math.log10(s / win + 1e-12);
+  }
+  const top = db.reduce((a, b) => Math.max(a, b), -120);
+  const back = Math.round(0.05 * sr / hop), minGap = 0.1;
+  const rise = f => { let m = Infinity; for (let j = Math.max(0, f - back); j < f; j++) m = Math.min(m, db[j]); return db[f] - m; };
+  const out = [0];
+  for (let f = 1; f < frames - 1; f++) {
+    const r = rise(f);
+    if (r < 5 || db[f] < top - 35 || r < rise(f - 1) || r <= rise(f + 1)) continue;
+    // フレームの中で振幅が立ち上がるサンプルを探し、少し手前から切る
+    const a = Math.max(0, (f - 2) * hop), b = Math.min(x.length, f * hop + win);
+    let peak = 0;
+    for (let i = a; i < b; i++) peak = Math.max(peak, Math.abs(x[i]));
+    let st = a;
+    while (st < b && Math.abs(x[st]) < peak * 0.4) st++;
+    const t = Math.max(0, st / sr - DRUM_LEAD);
+    if (t - out[out.length - 1] >= minGap) out.push(t);
+  }
+  return out;
+}
+
+// 歪んだ音などで弾き始めを拾いそこねても拍がずれないよう、近くに弾き始めがない拍の頭でも切る
+function addBeatCuts(onsets, spb, dur) {
+  const out = [...onsets];
+  for (let t = spb; t < dur - 0.05; t += spb) {
+    if (!onsets.some(o => Math.abs(o - t) < 0.06)) out.push(t);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+// head（metroCtx の時刻・小節頭）からループを鳴らす。その拍がもう予約済みなら、そこから今までの分を後追いで予約する
+function startLoopAt(head) {
+  const spb = 60 / metro.bpm;
+  const n = clock.running ? Math.round((clock.nextTime - head) / spb) : 0;
+  if (n <= 0) { looper.waiting = true; looper.pendingPlay = true; return; }
+  looper.pendingPlay = false; looper.waiting = false; looper.beat = 0;
+  for (let i = 0; i < n; i++) scheduleLooperBeat(head + i * spb, spb);
+}
+
+// ルーパーの1拍分。時刻はクロック(metroCtx)のものをギターの ctx に換算する
+function scheduleLooperBeat(time, spb) {
+  if (!running) return;
+  if (!looper.out || looper.out.context !== ctx) {
+    looper.out = ctx.createGain();
+    looper.out.gain.value = looper.level;
+    looper.out.connect(ctx.destination);
+  }
+  scheduleSliceBeat(looper, ctx, metroToCtx(time), spb, true);
 }
 
 function playLoop() {
   if (!running || !looper.buffer) { setStatus(looper.buffer ? 'POWER OFF' : 'EMPTY'); return; }
   switchScene(looper.playScene);
-  looper.state = 'playing';
-  // メトロノームやドラムが鳴っていれば次の小節頭から
-  if (clock.running) looper.pendingPlay = true;
-  else startPlayback();
+  looper.state = 'playing'; looper.run = true;
+  // 次の小節頭から（クロックが止まっていれば動かしてすぐ）
+  looper.waiting = true; looper.pendingPlay = true;
   updatePlayStopBtn();
   setStatus('▶ PLAYING');
   updateClock();
 }
 function stopLooper() {
   const had = looper.buffer;
-  looper.pendingPlay = false;
+  looper.pendingPlay = false; looper.run = false;
   cancelCapture();
-  stopPlayback();
+  stopSliceVoices(looper);
   looper.state = had ? 'stopped' : 'empty';
   looper.phaseBeat = 0;
   utilDom.lRec.classList.remove('armed');
@@ -3123,9 +3330,9 @@ function stopLooper() {
   updateClock();
 }
 function clearLoop() {
-  looper.pendingPlay = false;
+  looper.pendingPlay = false; looper.run = false;
   cancelCapture();
-  stopPlayback();
+  stopSliceVoices(looper);
   looper.buffer = null;
   looper.state = 'empty'; looper.phaseBeat = 0;
   utilDom.lRec.classList.remove('armed');
