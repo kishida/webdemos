@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+
+<!-- Google tag (gtag.js) -->
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-2YMCH5GKYT"></script>
+<script>
+  window.dataLayer = window.dataLayer || [];
+  function gtag(){dataLayer.push(arguments);}
+  gtag('js', new Date());
+
+  gtag('config', 'G-2YMCH5GKYT');
+</script>
+
+<meta property="og:title" content="ふたりジャンプ">
+<meta property="og:description" content="ふたりジャンプ 一組のスキーにふたりで乗ってジャンプ">
+<meta property="og:image" content="https://kishida.github.io/webdemos/skiduet/ogp.png">
+<meta property="og:url" content="https://kishida.github.io/webdemos/skiduet/index.html"/>
+<meta name="twitter:card" content="summary_large_image"/>
+<meta name="twitter:site" content="@kis"/>
+
+<title>ふたりジャンプ</title><link rel="stylesheet" href="style.css"><link rel="icon" href="data:,">
+<script type="importmap">{"imports":{"three":"./lib/three.module.js"}}</script></head>
+<body>
+<canvas id="c"></canvas><div id="flash"></div>
+<div id="hud" hidden>
+  <div id="bug"><b class="live">LIVE</b><b class="rep">リプレイ</b><span>白嶺シャンツェ K120</span></div>
+  <div id="tele"><div><small>速度</small><b id="spd">0</b><i>km/h</i></div><div><small>風</small><b id="wind">0</b><i>m/s</i></div><div id="dbox"><small>飛距離</small><b id="dist">0.0</b><i>m</i></div></div>
+  <div id="cards"></div>
+  <div id="timing"><div class="ring goal"></div><div class="ring move"></div><p id="tlabel"></p></div>
+  <div id="keys"><div class="k f" id="kf"><b>F</b><span>前の人</span></div><div class="k j" id="kj"><b>J</b><span>後ろの人</span></div></div>
+  <div id="call"></div>
+  <div id="hint">何かキーを押すか、画面をタップすると結果に戻ります</div>
+  <div id="cap"><b id="who"></b><span id="say"></span></div>
+</div>
+<section id="title">
+  <h1>ふたりジャンプ</h1><p class="lead">2人で1組のスキー板に乗り、飛び、決めて、着地する。</p>
+  <ul><li><kbd class="f">F</kbd> 前の人　<kbd class="j">J</kbd> 後ろの人</li><li>踏切と着地は<b>2人同時</b>に、輪が重なる瞬間</li><li>空中では札の順に打って<b>ペア技</b></li></ul>
+  <button id="start">競技を始める</button><p class="note" id="note">スマートフォンは画面の左半分と右半分。1台を2人で操作してもかまいません。<br>M 消音　V 実況音声の切り替え</p>
+</section>
+<section id="panel" hidden></section>
+<div id="load">会場を設営しています</div>
+<script type="module" src="js/main.js"></script></body></html>

@@ -15,6 +15,13 @@ https://kishida.github.io/webdemos/
 
 2026/10/08
 
+## ふたりスキー
+
+[ふたりスキー](skiduet/index.html)  
+![ふたりスキー](assets/skiduet.png)
+
+2026/12/24
+
 ## 水槽
 
 [水槽](aquarium/index.html)  
